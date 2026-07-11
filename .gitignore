@@ -1,0 +1,34 @@
+# Yarn PnP keeps release/config files in Git, but the package cache is local.
+frontend/.yarn/*
+!frontend/.yarn/patches/
+!frontend/.yarn/patches/**
+!frontend/.yarn/plugins/
+!frontend/.yarn/plugins/**
+!frontend/.yarn/releases/
+!frontend/.yarn/releases/**
+!frontend/.yarn/sdks/
+!frontend/.yarn/sdks/**
+!frontend/.yarn/versions/
+!frontend/.yarn/versions/**
+frontend/.yarn/cache/
+frontend/.yarn/install-state.gz
+frontend/.yarn/unplugged/
+frontend/.pnp.*.tmp
+node_modules/
+
+# Build output
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+backend/target/
+
+# Local runtime state
+data/
+config/
+backend-server.*.log
+.tmp/
+
+# Logs and editor state
+*.log
+.DS_Store
+.idea/
+.vscode/
