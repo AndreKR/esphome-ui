@@ -458,6 +458,8 @@ async fn main() -> Result<()> {
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("ESPHome UI listening on http://{addr}");
+    println!("Config directory: {}", state.data_dir.display());
     tracing::info!("listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
