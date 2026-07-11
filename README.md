@@ -40,8 +40,10 @@ docker run \
 
 ### Local
 
+Just download and run:
+
 ```shell
-./esphome-ui
+./esphome-ui-windows-x86_64.exe
 ```
 
 The default ESPHome config dir is `./config` (relative to the cwd), override with `ESPHOME_UI_DATA_DIR`.
