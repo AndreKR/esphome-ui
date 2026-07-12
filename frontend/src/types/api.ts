@@ -17,7 +17,7 @@ export interface DeviceSummary {
 
 export type ConfigFileKind = 'folder' | 'deviceYaml' | 'includeYaml' | 'secrets' | 'other';
 export type DeviceOnlineStatus = 'unknown' | 'online' | 'offline';
-export type DeviceMetadataSource = 'espHome' | 'unavailable';
+export type DeviceMetadataSource = 'espHome' | 'configurationError' | 'unavailable';
 export type FolderIcon = 'folder' | 'components' | 'includes';
 
 export interface DeviceMetadata {

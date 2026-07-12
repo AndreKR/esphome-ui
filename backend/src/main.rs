@@ -179,6 +179,7 @@ struct DeviceMetadataStreamEvent {
 #[serde(rename_all = "camelCase")]
 enum DeviceMetadataSource {
     EspHome,
+    ConfigurationError,
     Unavailable,
 }
 
@@ -1266,11 +1267,19 @@ async fn read_device_metadata(
             Ok(config) => config,
             Err(error) => {
                 tracing::debug!(path = %config_arg, error, "device metadata unavailable");
+                let metadata_source = if esphome::read_version(&settings.invocation, project_dir)
+                    .await
+                    .is_some()
+                {
+                    DeviceMetadataSource::ConfigurationError
+                } else {
+                    DeviceMetadataSource::Unavailable
+                };
                 return DeviceMetadata {
                     name: None,
                     platform: None,
                     esphome_version: None,
-                    metadata_source: DeviceMetadataSource::Unavailable,
+                    metadata_source,
                     online: DeviceOnlineStatus::Unknown,
                     update_available: None,
                 };

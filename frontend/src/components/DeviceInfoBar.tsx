@@ -14,6 +14,7 @@ export function DeviceInfoBar({ device, metadataLoading = false }: Props) {
   const online = device.device?.online ?? 'unknown';
   const statusClass = online === 'online' ? 'bg-emerald-500' : online === 'offline' ? 'bg-rose-500' : 'bg-slate-300';
   const isUnavailableMetadata = device.device?.metadataSource === 'unavailable';
+  const hasConfigurationError = device.device?.metadataSource === 'configurationError';
   const deviceName = device.device?.name ?? '<Device name unknown>';
   const updateAvailable = device.device?.updateAvailable;
 
@@ -36,7 +37,12 @@ export function DeviceInfoBar({ device, metadataLoading = false }: Props) {
       ) : isUnavailableMetadata ? (
         <div className="flex gap-2 rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-amber-800">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>Device details are unavailable. Configure a working ESPHome invocation to resolve substitutions, packages, and includes.</span>
+          <span>ESPHome is unavailable. Configure a working ESPHome invocation before device details can load.</span>
+        </div>
+      ) : hasConfigurationError ? (
+        <div className="flex gap-2 rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-amber-800">
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <span>ESPHome could not resolve this configuration. Fix config errors, including unavailable external components, before device details can load.</span>
         </div>
       ) : (
       <div className="space-y-1.5">
