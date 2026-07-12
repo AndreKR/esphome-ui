@@ -38,7 +38,7 @@ COPY --from=backend-builder /app/backend/target/release/esphome-ui-backend /usr/
 
 ENV ESPHOME_UI_HOST=0.0.0.0
 ENV ESPHOME_UI_PORT=80
-ENV ESPHOME_UI_DATA_DIR=/config
+ENV ESPHOME_UI_CONFIG_DIR=/config
 
 EXPOSE 80
 VOLUME ["/config"]

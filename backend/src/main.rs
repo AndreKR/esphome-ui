@@ -69,8 +69,8 @@ struct Args {
     host: String,
     #[arg(long, env = "ESPHOME_UI_PORT", default_value_t = 6053)]
     port: u16,
-    #[arg(long, env = "ESPHOME_UI_DATA_DIR", default_value = "config")]
-    data_dir: PathBuf,
+    #[arg(long, env = "ESPHOME_UI_CONFIG_DIR", default_value = "config")]
+    config_dir: PathBuf,
     #[arg(long, env = "ESPHOME_UI_FRONTEND_DIST")]
     frontend_dist: Option<PathBuf>,
     #[arg(long, hide = true)]
@@ -414,8 +414,8 @@ async fn main() -> Result<()> {
         apply_update(staged_executable, target_executable, &args)?;
         return Ok(());
     }
-    initialize_config_dir(&args.data_dir).await?;
-    let data_dir = absolute_path(&args.data_dir)?;
+    initialize_config_dir(&args.config_dir).await?;
+    let data_dir = absolute_path(&args.config_dir)?;
     let (mdns_updates, _) = broadcast::channel(64);
     start_mdns_listener(mdns_updates.clone());
 
@@ -2065,8 +2065,8 @@ fn restart_arguments(args: &Args) -> Vec<OsString> {
         args.host.clone().into(),
         "--port".into(),
         args.port.to_string().into(),
-        "--data-dir".into(),
-        args.data_dir.clone().into_os_string(),
+        "--config-dir".into(),
+        args.config_dir.clone().into_os_string(),
     ];
     if let Some(frontend_dist) = &args.frontend_dist {
         values.push("--frontend-dist".into());

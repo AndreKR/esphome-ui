@@ -46,7 +46,7 @@ Just download and run:
 ./esphome-ui-windows-x86_64.exe
 ```
 
-The default ESPHome config dir is `./config` (relative to the cwd), override with `ESPHOME_UI_DATA_DIR`.
+The default ESPHome config dir is `./config` (relative to the cwd), override with `ESPHOME_UI_CONFIG_DIR`.
 
 ## Development
 
