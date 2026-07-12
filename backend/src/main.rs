@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     hash::{Hash, Hasher},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -29,15 +29,17 @@ use axum::{
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use futures::Stream;
+use if_addrs::IfAddr;
 #[cfg(feature = "embed-frontend")]
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::{
     fs,
     io::{AsyncBufReadExt, BufReader},
     net::UdpSocket,
     process::Command,
-    sync::{broadcast, RwLock, Semaphore},
+    sync::{broadcast, Mutex, RwLock, Semaphore},
     time::{timeout, Duration},
 };
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
@@ -76,6 +78,7 @@ struct AppState {
     settings_path: PathBuf,
     jobs: Arc<RwLock<HashMap<Uuid, JobHandle>>>,
     device_metadata_permits: Arc<Semaphore>,
+    mdns_socket: Arc<Mutex<Option<MdnsSocket>>>,
 }
 
 #[derive(Clone)]
@@ -84,6 +87,12 @@ struct JobHandle {
     sender: broadcast::Sender<JobEvent>,
     events: Arc<RwLock<Vec<JobEvent>>>,
     cancel_sender: broadcast::Sender<()>,
+}
+
+struct MdnsSocket {
+    socket: UdpSocket,
+    options_socket: StdUdpSocket,
+    interfaces: Vec<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +385,7 @@ async fn main() -> Result<()> {
         data_dir,
         jobs: Arc::new(RwLock::new(HashMap::new())),
         device_metadata_permits: Arc::new(Semaphore::new(DEVICE_METADATA_CONCURRENCY)),
+        mdns_socket: Arc::new(Mutex::new(None)),
     };
 
     migrate_legacy_settings(&state.data_dir, &state.settings_path).await?;
@@ -984,7 +994,7 @@ async fn load_device_metadata_for_path(state: &AppState, path: &str) -> ApiResul
         .map_err(|_| ApiError::service_unavailable("device metadata loader is unavailable"))?;
     let settings = read_settings(&state).await?;
     let project_dir = project_dir(&state, &settings).await?;
-    Ok(read_device_metadata(&absolute, &settings, &project_dir).await)
+    Ok(read_device_metadata(state, &absolute, &settings, &project_dir).await)
 }
 
 async fn device_metadata_stream(
@@ -1211,6 +1221,7 @@ fn is_device_yaml(root: &Path, path: &Path) -> bool {
 }
 
 async fn read_device_metadata(
+    state: &AppState,
     path: &Path,
     settings: &Settings,
     project_dir: &Path,
@@ -1234,7 +1245,7 @@ async fn read_device_metadata(
             }
         };
 
-    // Read ESPHome's local build record for supplemental address and build-version data.
+    // Read ESPHome's local build record for supplemental build-version data.
     let storage = read_device_storage(project_dir, path).await;
 
     // Get the device identity and platform from the resolved configuration
@@ -1262,7 +1273,7 @@ async fn read_device_metadata(
         .map(|(built, current)| built != current);
 
     // Query the device's mDNS hostname to determine the current LAN status.
-    let online = resolve_lan_status(name.as_deref()).await;
+    let online = resolve_lan_status(&state.mdns_socket, name.as_deref()).await;
 
     // Combine resolved-config metadata, supplemental build state, and live LAN status.
     DeviceMetadata {
@@ -1366,48 +1377,108 @@ fn yaml_u16(value: &serde_yaml::Value) -> Option<u16> {
     }
 }
 
-async fn resolve_lan_status(name: Option<&str>) -> DeviceOnlineStatus {
+async fn resolve_lan_status(
+    mdns_socket: &Arc<Mutex<Option<MdnsSocket>>>,
+    name: Option<&str>,
+) -> DeviceOnlineStatus {
     let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
         return DeviceOnlineStatus::Unknown;
     };
     let hostname = format!("{}.local", name.trim_end_matches('.'));
-    if mdns_resolve_ipv4(&hostname).await {
-        DeviceOnlineStatus::Online
-    } else {
-        DeviceOnlineStatus::Offline
+    match mdns_resolve_ipv4(mdns_socket, &hostname).await {
+        Some(true) => DeviceOnlineStatus::Online,
+        Some(false) => DeviceOnlineStatus::Offline,
+        None => DeviceOnlineStatus::Unknown,
     }
 }
 
-async fn mdns_resolve_ipv4(address: &str) -> bool {
+async fn mdns_resolve_ipv4(
+    mdns_socket: &Arc<Mutex<Option<MdnsSocket>>>,
+    address: &str,
+) -> Option<bool> {
     let Ok(query) = build_mdns_query(address) else {
-        return false;
+        tracing::warn!(address, "could not build mDNS query");
+        return None;
     };
-    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
-        return false;
-    };
-    if socket
-        .send_to(&query, (Ipv4Addr::new(224, 0, 0, 251), 5353))
-        .await
-        .is_err()
-    {
-        return false;
+    let mut socket = mdns_socket.lock().await;
+    if socket.is_none() {
+        match open_mdns_socket() {
+            Ok(new_socket) => *socket = Some(new_socket),
+            Err(error) => {
+                tracing::warn!(%error, "could not open mDNS socket");
+                return None;
+            }
+        }
     }
-    let deadline = tokio::time::sleep(Duration::from_secs(3));
+    let socket = socket.as_ref()?;
+    let mut discarded = [0_u8; 1500];
+    while socket.socket.try_recv_from(&mut discarded).is_ok() {}
+    for interface in &socket.interfaces {
+        if let Err(error) = SockRef::from(&socket.options_socket).set_multicast_if_v4(interface) {
+            tracing::warn!(%error, %interface, "could not select mDNS network interface");
+            continue;
+        }
+        if let Err(error) = socket
+            .socket
+            .send_to(&query, (Ipv4Addr::new(224, 0, 0, 251), 5353))
+            .await
+        {
+            tracing::warn!(%error, address, %interface, "could not send mDNS query");
+        }
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(deadline);
     let mut buffer = [0_u8; 1500];
     loop {
         tokio::select! {
-            _ = &mut deadline => return false,
-            received = socket.recv_from(&mut buffer) => {
+            _ = &mut deadline => return Some(false),
+            received = socket.socket.recv_from(&mut buffer) => {
                 let Ok((len, _)) = received else {
-                    return false;
+                    return None;
                 };
-                if mdns_response_has_ipv4_answer(&buffer[..len]) {
-                    return true;
+                if mdns_response_has_ipv4_answer(&buffer[..len], address) {
+                    return Some(true);
                 }
             }
         }
     }
+}
+
+fn open_mdns_socket() -> Result<MdnsSocket> {
+    let interfaces = mdns_interfaces()?;
+    if interfaces.is_empty() {
+        return Err(anyhow!("no non-loopback IPv4 interface is available"));
+    }
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 5353)).into())?;
+
+    let socket: StdUdpSocket = socket.into();
+    socket.set_nonblocking(true)?;
+    let options_socket = socket.try_clone()?;
+    let socket = UdpSocket::from_std(socket)?;
+    let group = Ipv4Addr::new(224, 0, 0, 251);
+    for interface in &interfaces {
+        socket.join_multicast_v4(group, *interface)?;
+    }
+    Ok(MdnsSocket {
+        socket,
+        options_socket,
+        interfaces,
+    })
+}
+
+fn mdns_interfaces() -> Result<Vec<Ipv4Addr>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter(|interface| !interface.is_loopback())
+        .filter_map(|interface| match interface.addr {
+            IfAddr::V4(address) => Some(address.ip),
+            IfAddr::V6(_) => None,
+        })
+        .collect())
 }
 
 fn build_mdns_query(address: &str) -> Result<Vec<u8>> {
@@ -1429,12 +1500,12 @@ fn build_mdns_query(address: &str) -> Result<Vec<u8>> {
     packet.push(0);
     packet.extend_from_slice(&[
         0, 1, // A
-        0x80, 1, // IN with unicast-response bit
+        0, 1, // IN with multicast response
     ]);
     Ok(packet)
 }
 
-fn mdns_response_has_ipv4_answer(packet: &[u8]) -> bool {
+fn mdns_response_has_ipv4_answer(packet: &[u8], address: &str) -> bool {
     if packet.len() < 12 {
         return false;
     }
@@ -1444,13 +1515,16 @@ fn mdns_response_has_ipv4_answer(packet: &[u8]) -> bool {
         + u16::from_be_bytes([packet[10], packet[11]]) as usize;
     let mut offset = 12;
     for _ in 0..questions {
-        if skip_dns_name(packet, &mut offset).is_none() || offset + 4 > packet.len() {
+        if read_dns_name(packet, &mut offset).is_none() || offset + 4 > packet.len() {
             return false;
         }
         offset += 4;
     }
     for _ in 0..answers {
-        if skip_dns_name(packet, &mut offset).is_none() || offset + 10 > packet.len() {
+        let Some(name) = read_dns_name(packet, &mut offset) else {
+            return false;
+        };
+        if offset + 10 > packet.len() {
             return false;
         }
         let record_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
@@ -1460,7 +1534,11 @@ fn mdns_response_has_ipv4_answer(packet: &[u8]) -> bool {
         if offset + data_len > packet.len() {
             return false;
         }
-        if record_type == 1 && record_class == 1 && data_len == 4 {
+        if record_type == 1
+            && record_class == 1
+            && data_len == 4
+            && name.eq_ignore_ascii_case(address.trim_end_matches('.'))
+        {
             return true;
         }
         offset += data_len;
@@ -1468,22 +1546,45 @@ fn mdns_response_has_ipv4_answer(packet: &[u8]) -> bool {
     false
 }
 
-fn skip_dns_name(packet: &[u8], offset: &mut usize) -> Option<()> {
+fn read_dns_name(packet: &[u8], offset: &mut usize) -> Option<String> {
+    let mut labels = Vec::new();
+    let mut cursor = *offset;
+    let mut jumped = false;
+    let mut jumps = 0;
     loop {
-        let length = *packet.get(*offset)?;
-        *offset += 1;
+        let length = *packet.get(cursor)?;
+        cursor += 1;
         if length == 0 {
-            return Some(());
+            if !jumped {
+                *offset = cursor;
+            }
+            return Some(labels.join("."));
         }
         if length & 0xc0 == 0xc0 {
-            *offset += 1;
-            return (*offset <= packet.len()).then_some(());
+            let next = *packet.get(cursor)?;
+            cursor += 1;
+            if !jumped {
+                *offset = cursor;
+                jumped = true;
+            }
+            cursor = (((length & 0x3f) as usize) << 8) | next as usize;
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            continue;
         }
         if length & 0xc0 != 0 {
             return None;
         }
-        *offset += length as usize;
-        if *offset > packet.len() {
+        let end = cursor.checked_add(length as usize)?;
+        let label = std::str::from_utf8(packet.get(cursor..end)?).ok()?;
+        labels.push(label.to_string());
+        cursor = end;
+        if !jumped {
+            *offset = cursor;
+        }
+        if cursor > packet.len() {
             return None;
         }
     }
