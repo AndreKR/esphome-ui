@@ -13,7 +13,7 @@ export function DeviceInfoBar({ device, metadataLoading = false }: Props) {
 
   const online = device.device?.online ?? 'unknown';
   const statusClass = online === 'online' ? 'bg-emerald-500' : online === 'offline' ? 'bg-rose-500' : 'bg-slate-300';
-  const isFallbackMetadata = device.device?.metadataSource === 'fallback';
+  const isUnavailableMetadata = device.device?.metadataSource === 'unavailable';
   const deviceName = device.device?.name ?? '<Device name unknown>';
   const updateAvailable = device.device?.updateAvailable;
 
@@ -33,7 +33,7 @@ export function DeviceInfoBar({ device, metadataLoading = false }: Props) {
           <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin" />
           <span>Loading device details from ESPHome...</span>
         </div>
-      ) : isFallbackMetadata ? (
+      ) : isUnavailableMetadata ? (
         <div className="flex gap-2 rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-amber-800">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <span>Device details are unavailable. Configure a working ESPHome invocation to resolve substitutions, packages, and includes.</span>

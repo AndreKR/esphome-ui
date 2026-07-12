@@ -1,9 +1,11 @@
+mod esphome;
+
 use std::{
     collections::hash_map::DefaultHasher,
     collections::HashMap,
     ffi::OsString,
     hash::{Hash, Hasher},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -33,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
     io::{AsyncBufReadExt, BufReader},
+    net::UdpSocket,
     process::Command,
     sync::{broadcast, RwLock, Semaphore},
     time::{timeout, Duration},
@@ -44,7 +47,6 @@ use walkdir::WalkDir;
 
 const UI_METADATA_FILE: &str = ".esphome-ui";
 const LEGACY_SETTINGS_FILE: &str = "settings.json";
-const MANAGED_INSTALL_DIR: &str = ".esphome-installation";
 const UI_CACHE_DIR: &str = ".esphome-ui-cache";
 const SCHEMA_HOST: &str = "https://schema.esphome.io";
 const SCHEMA_ADAPTER_VERSION: &str = "schema-esphome-io-v1";
@@ -150,16 +152,6 @@ struct DeviceMetadata {
     update_available: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EspHomeMetadata {
-    name: Option<String>,
-    platform: Option<String>,
-    esphome_version: Option<String>,
-    online: Option<DeviceOnlineStatus>,
-    update_available: Option<bool>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceMetadataStreamRequest {
@@ -177,7 +169,7 @@ struct DeviceMetadataStreamEvent {
 #[serde(rename_all = "camelCase")]
 enum DeviceMetadataSource {
     EspHome,
-    Fallback,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,7 +212,7 @@ struct CreateDirectoryRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
-    invocation: InvocationSettings,
+    invocation: esphome::InvocationSettings,
     project_dir: Option<String>,
 }
 
@@ -279,31 +271,12 @@ enum EditorSchemaValueKind {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            invocation: InvocationSettings::LocalBinary {
+            invocation: esphome::InvocationSettings::LocalBinary {
                 executable: "esphome".into(),
             },
             project_dir: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum InvocationSettings {
-    LocalBinary {
-        executable: String,
-    },
-    ManagedInstallation,
-    PythonModule {
-        python: String,
-    },
-    Docker {
-        image: String,
-        extra_args: Vec<String>,
-    },
-    Custom {
-        command_template: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,7 +551,7 @@ fn editor_schema_cache_path(project_dir: &Path, schema_version: &str) -> Result<
 }
 
 async fn resolve_schema_version(settings: &Settings, project_dir: &Path) -> ApiResult<String> {
-    let requested = esphome_invocation_version(settings, project_dir)
+    let requested = esphome::read_version(&settings.invocation, project_dir)
         .await
         .as_deref()
         .map(schema_version_from_esphome_version)
@@ -604,60 +577,6 @@ fn schema_version_from_esphome_version(raw: &str) -> String {
         .unwrap_or(version)
         .trim_matches(|char: char| char == ',' || char == ';')
         .to_string()
-}
-
-async fn esphome_invocation_version(settings: &Settings, project_dir: &Path) -> Option<String> {
-    let (program, args) = build_version_command(settings, project_dir).ok()?;
-    let output = timeout(
-        Duration::from_secs(5),
-        Command::new(program)
-            .args(args)
-            .current_dir(project_dir)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = if output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stderr).to_string()
-    } else {
-        String::from_utf8_lossy(&output.stdout).to_string()
-    };
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn build_version_command(
-    settings: &Settings,
-    project_dir: &Path,
-) -> ApiResult<(OsString, Vec<String>)> {
-    match &settings.invocation {
-        InvocationSettings::LocalBinary { executable } => {
-            Ok((OsString::from(executable), vec!["version".into()]))
-        }
-        InvocationSettings::ManagedInstallation => {
-            Ok((managed_install_esphome(project_dir), vec!["version".into()]))
-        }
-        InvocationSettings::PythonModule { python } => Ok((
-            OsString::from(python),
-            vec!["-m".into(), "esphome".into(), "version".into()],
-        )),
-        InvocationSettings::Docker { image, extra_args } => {
-            let mut args = vec!["run".into(), "--rm".into()];
-            args.extend(extra_args.clone());
-            args.push(image.clone());
-            args.push("version".into());
-            Ok((OsString::from("docker"), args))
-        }
-        InvocationSettings::Custom { .. } => Err(ApiError::service_unavailable(
-            "editor schema extraction is unavailable for custom ESPHome commands",
-        )),
-    }
 }
 
 fn schema_bundle_cache_path(
@@ -1065,9 +984,7 @@ async fn load_device_metadata_for_path(state: &AppState, path: &str) -> ApiResul
         .map_err(|_| ApiError::service_unavailable("device metadata loader is unavailable"))?;
     let settings = read_settings(&state).await?;
     let project_dir = project_dir(&state, &settings).await?;
-    read_device_metadata(&absolute, &settings, &project_dir)
-        .await
-        .map_err(ApiError::from)
+    Ok(read_device_metadata(&absolute, &settings, &project_dir).await)
 }
 
 async fn device_metadata_stream(
@@ -1078,6 +995,7 @@ async fn device_metadata_stream(
 }
 
 async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
+    // Wait for the initial request that defines the device paths to monitor.
     let Some(Ok(Message::Text(text))) = socket.recv().await else {
         return;
     };
@@ -1087,6 +1005,8 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
             .await;
         return;
     };
+
+    // Ignore blank paths.
     let paths = request
         .paths
         .into_iter()
@@ -1097,6 +1017,7 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
     }
 
     loop {
+        // Start one metadata lookup per requested path
         let results = futures::stream::iter(paths.clone().into_iter().map(|path| {
             let state = state.clone();
             async move {
@@ -1106,6 +1027,7 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
         }));
         let mut results = futures::StreamExt::buffer_unordered(results, paths.len());
 
+        // Send each result as soon as its lookup finishes.
         while let Some((path, result)) = futures::StreamExt::next(&mut results).await {
             match result {
                 Ok(metadata) => {
@@ -1122,9 +1044,12 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
                 }
             }
         }
+
+        // Sleep before the next round
         tokio::select! {
             _ = tokio::time::sleep(DEVICE_METADATA_STREAM_INTERVAL) => {}
             message = socket.recv() => {
+                // A close or socket error ends the stream; other messages only wake the refresh loop.
                 if message.is_none() || matches!(message, Some(Ok(Message::Close(_)) | Err(_))) {
                     return;
                 }
@@ -1188,7 +1113,14 @@ async fn build_config_tree(root: &Path, path: &Path) -> ApiResult<ConfigTreeNode
         None
     };
     let device = if matches!(file_kind, ConfigFileKind::DeviceYaml) {
-        read_device_metadata_fallback(path).await.ok()
+        Some(DeviceMetadata {
+            name: None,
+            platform: None,
+            esphome_version: None,
+            metadata_source: DeviceMetadataSource::Unavailable,
+            online: DeviceOnlineStatus::Unknown,
+            update_available: None,
+        })
     } else {
         None
     };
@@ -1236,7 +1168,7 @@ fn should_hide_config_path(root: &Path, path: &Path) -> bool {
     let file_name = path.file_name().and_then(|s| s.to_str());
     matches!(
         first,
-        Some(".esphome") | Some(MANAGED_INSTALL_DIR) | Some(UI_CACHE_DIR)
+        Some(".esphome") | Some(esphome::MANAGED_INSTALL_DIR) | Some(UI_CACHE_DIR)
     ) || matches!(file_name, Some(UI_METADATA_FILE))
 }
 
@@ -1282,168 +1214,64 @@ async fn read_device_metadata(
     path: &Path,
     settings: &Settings,
     project_dir: &Path,
-) -> Result<DeviceMetadata> {
-    if let Some(metadata) = read_device_metadata_from_esphome(path, settings, project_dir).await {
-        return Ok(DeviceMetadata {
-            name: metadata.name.or_else(|| {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-            }),
-            platform: metadata.platform,
-            esphome_version: metadata.esphome_version,
-            metadata_source: DeviceMetadataSource::EspHome,
-            online: metadata.online.unwrap_or(DeviceOnlineStatus::Unknown),
-            update_available: metadata.update_available,
-        });
+) -> DeviceMetadata {
+    let config_arg = relative_slash(project_dir, path)
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+    let resolved_config =
+        match esphome::read_resolved_config(&settings.invocation, project_dir, &config_arg).await {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::debug!(path = %config_arg, error, "device metadata unavailable");
+                return DeviceMetadata {
+                    name: None,
+                    platform: None,
+                    esphome_version: None,
+                    metadata_source: DeviceMetadataSource::Unavailable,
+                    online: DeviceOnlineStatus::Unknown,
+                    update_available: None,
+                };
+            }
+        };
+    let storage = read_device_storage(project_dir, path).await;
+    let esphome = yaml_mapping_get(&resolved_config, "esphome");
+    let name = esphome
+        .and_then(|value| yaml_mapping_get(value, "name"))
+        .and_then(yaml_string);
+    let platform = device_platform_from_config(&resolved_config);
+    let address = storage
+        .as_ref()
+        .and_then(|value| value.get("address"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .or_else(|| device_address_from_config(&resolved_config))
+        .or_else(|| name.as_ref().map(|name| format!("{name}.local")));
+    let esphome_version = storage
+        .as_ref()
+        .and_then(|value| value.get("esphome_version"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let current_version = esphome::read_version(&settings.invocation, project_dir)
+        .await
+        .as_deref()
+        .map(schema_version_from_esphome_version);
+    let update_available = esphome_version
+        .as_ref()
+        .zip(current_version.as_ref())
+        .map(|(built, current)| built != current);
+    let online = resolve_lan_status(address.as_deref()).await;
+
+    DeviceMetadata {
+        name: name.or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        }),
+        platform,
+        esphome_version,
+        metadata_source: DeviceMetadataSource::EspHome,
+        online,
+        update_available,
     }
-
-    read_device_metadata_fallback(path).await
-}
-
-async fn read_device_metadata_fallback(_path: &Path) -> Result<DeviceMetadata> {
-    Ok(DeviceMetadata {
-        name: None,
-        platform: None,
-        esphome_version: None,
-        metadata_source: DeviceMetadataSource::Fallback,
-        online: DeviceOnlineStatus::Unknown,
-        update_available: None,
-    })
-}
-
-async fn read_device_metadata_from_esphome(
-    path: &Path,
-    settings: &Settings,
-    project_dir: &Path,
-) -> Option<EspHomeMetadata> {
-    let managed_python = managed_install_python(&project_dir.join(MANAGED_INSTALL_DIR));
-    let managed_python_path = PathBuf::from(&managed_python);
-    let python = if managed_python_path.exists() {
-        managed_python
-    } else if let InvocationSettings::PythonModule { python } = &settings.invocation {
-        OsString::from(python)
-    } else {
-        return None;
-    };
-
-    let script = r#"
-import json
-import subprocess
-import sys
-from ipaddress import ip_address
-from pathlib import Path
-
-from esphome import const
-from esphome.config import read_config
-from esphome.core import CORE
-
-def read_storage(config_path):
-    filename = Path(config_path).name
-    storage_path = Path.cwd() / ".esphome" / "storage" / f"{filename}.json"
-    try:
-        with storage_path.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except Exception:
-        return None
-
-def is_mdns_address(address):
-    if not address:
-        return False
-    address = str(address).strip()
-    try:
-        ip_address(address)
-        return False
-    except ValueError:
-        pass
-    return "." not in address or address.rstrip(".").endswith(".local")
-
-async def ping_address(address):
-    if not address:
-        return False
-    address = str(address).strip().rstrip(".")
-    command = ["ping", "-n", "1", "-w", "1000", address] if sys.platform == "win32" else ["ping", "-c", "1", "-W", "1", address]
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await asyncio.wait_for(process.wait(), timeout=2.0)
-        return process.returncode == 0
-    except Exception:
-        return False
-
-async def resolve_lan_status(address):
-    if not address:
-        return "unknown"
-    try:
-        from esphome.zeroconf import AsyncEsphomeZeroconf
-        aiozc = AsyncEsphomeZeroconf()
-        try:
-            if is_mdns_address(address):
-                addresses = await aiozc.async_resolve_host(str(address).strip(), timeout=3.0)
-                if addresses:
-                    return "online"
-        finally:
-            await aiozc.async_close()
-    except Exception:
-        pass
-    return "online" if await ping_address(address) else "offline"
-
-target_platforms = ("esp32", "esp8266", "rp2040", "bk72xx", "rtl87xx", "libretiny", "host", "ln882x", "nrf52")
-
-CORE.config_path = Path(sys.argv[1])
-config = read_config({}, skip_external_update=True)
-user_config = getattr(config, "user_config", None) or config
-esphome = user_config.get("esphome", {}) if isinstance(user_config, dict) else {}
-storage = read_storage(sys.argv[1])
-platform = next((key for key in target_platforms if key in user_config), None) if isinstance(user_config, dict) else None
-address = None
-node_name = esphome.get("name") if isinstance(esphome, dict) else None
-if isinstance(storage, dict):
-    address = storage.get("address")
-try:
-    address = address or CORE.address
-except Exception:
-    address = f"{node_name}.local" if node_name else None
-
-import asyncio
-built_version = storage.get("esphome_version") if isinstance(storage, dict) else None
-current_version = const.__version__
-online = asyncio.run(resolve_lan_status(address))
-update_available = built_version != current_version if built_version else None
-print("ESPHOME_UI_METADATA=" + json.dumps({
-    "name": node_name,
-    "platform": platform,
-    "esphomeVersion": built_version,
-    "online": online,
-    "updateAvailable": update_available,
-}))
-"#;
-
-    let output = timeout(
-        Duration::from_secs(8),
-        Command::new(python)
-            .arg("-c")
-            .arg(script)
-            .arg(path)
-            .current_dir(project_dir)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("ESPHOME_UI_METADATA="))
-        .and_then(|line| serde_json::from_str(line).ok())
 }
 
 async fn read_publish_environment(
@@ -1451,67 +1279,240 @@ async fn read_publish_environment(
     settings: &Settings,
     project_dir: &Path,
 ) -> Option<PublishEnvironment> {
-    let managed_python = managed_install_python(&project_dir.join(MANAGED_INSTALL_DIR));
-    let managed_python_path = PathBuf::from(&managed_python);
-    let python = if managed_python_path.exists() {
-        managed_python
-    } else if let InvocationSettings::PythonModule { python } = &settings.invocation {
-        OsString::from(python)
-    } else {
-        return None;
-    };
+    let config_arg = relative_slash(project_dir, path)
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+    let config = esphome::read_resolved_config(&settings.invocation, project_dir, &config_arg)
+        .await
+        .ok()?;
+    let esphome = yaml_mapping_get(&config, "esphome");
+    let mqtt = yaml_mapping_get(&config, "mqtt");
+    Some(PublishEnvironment {
+        device_name: esphome
+            .and_then(|value| yaml_mapping_get(value, "name"))
+            .and_then(yaml_string),
+        mqtt_broker: mqtt
+            .and_then(|value| yaml_mapping_get(value, "broker"))
+            .and_then(yaml_string),
+        mqtt_port: mqtt
+            .and_then(|value| yaml_mapping_get(value, "port"))
+            .and_then(yaml_u16),
+        mqtt_username: mqtt
+            .and_then(|value| yaml_mapping_get(value, "username"))
+            .and_then(yaml_string),
+        mqtt_password: mqtt
+            .and_then(|value| yaml_mapping_get(value, "password"))
+            .and_then(yaml_string),
+        mqtt_topic_prefix: mqtt
+            .and_then(|value| yaml_mapping_get(value, "topic_prefix"))
+            .and_then(yaml_string),
+    })
+}
 
-    let script = r#"
-import json
-import sys
-from pathlib import Path
+async fn read_device_storage(project_dir: &Path, path: &Path) -> Option<serde_json::Value> {
+    let file_name = path.file_name()?.to_str()?;
+    let storage_path = project_dir
+        .join(".esphome")
+        .join("storage")
+        .join(format!("{file_name}.json"));
+    let text = fs::read_to_string(storage_path).await.ok()?;
+    serde_json::from_str(&text).ok()
+}
 
-from esphome.config import read_config
-from esphome.core import CORE
+fn device_platform_from_config(config: &serde_yaml::Value) -> Option<String> {
+    const TARGET_PLATFORMS: &[&str] = &[
+        "esp32",
+        "esp8266",
+        "rp2040",
+        "bk72xx",
+        "rtl87xx",
+        "libretiny",
+        "host",
+        "ln882x",
+        "nrf52",
+    ];
+    TARGET_PLATFORMS
+        .iter()
+        .find(|platform| yaml_mapping_get(config, platform).is_some())
+        .map(|platform| (*platform).to_string())
+}
 
-CORE.config_path = Path(sys.argv[1])
-config = read_config({}, skip_external_update=True)
-user_config = getattr(config, "user_config", None) or config
-esphome = user_config.get("esphome", {}) if isinstance(user_config, dict) else {}
-mqtt = user_config.get("mqtt", {}) if isinstance(user_config, dict) else {}
+fn device_address_from_config(config: &serde_yaml::Value) -> Option<String> {
+    ["wifi", "ethernet"]
+        .into_iter()
+        .find_map(|component| yaml_mapping_get(config, component))
+        .and_then(|component| yaml_mapping_get(component, "use_address"))
+        .and_then(yaml_string)
+}
 
-def string_value(value):
-    if value is None:
-        return None
-    return str(value)
+fn yaml_mapping_get<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
+    value
+        .as_mapping()?
+        .get(serde_yaml::Value::String(key.to_string()))
+}
 
-print("ESPHOME_UI_PUBLISH_ENV=" + json.dumps({
-    "deviceName": esphome.get("name") if isinstance(esphome, dict) else None,
-    "mqttBroker": string_value(mqtt.get("broker")) if isinstance(mqtt, dict) else None,
-    "mqttPort": mqtt.get("port") if isinstance(mqtt, dict) else None,
-    "mqttUsername": string_value(mqtt.get("username")) if isinstance(mqtt, dict) else None,
-    "mqttPassword": string_value(mqtt.get("password")) if isinstance(mqtt, dict) else None,
-    "mqttTopicPrefix": string_value(mqtt.get("topic_prefix")) if isinstance(mqtt, dict) else None,
-}))
-"#;
-
-    let output = timeout(
-        Duration::from_secs(8),
-        Command::new(python)
-            .arg("-c")
-            .arg(script)
-            .arg(path)
-            .current_dir(project_dir)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    if !output.status.success() {
-        return None;
+fn yaml_string(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(value) => Some(value.clone()),
+        serde_yaml::Value::Number(value) => Some(value.to_string()),
+        serde_yaml::Value::Bool(value) => Some(value.to_string()),
+        _ => None,
     }
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("ESPHOME_UI_PUBLISH_ENV="))
-        .and_then(|line| serde_json::from_str(line).ok())
+fn yaml_u16(value: &serde_yaml::Value) -> Option<u16> {
+    match value {
+        serde_yaml::Value::Number(value) => {
+            value.as_u64().and_then(|value| u16::try_from(value).ok())
+        }
+        serde_yaml::Value::String(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+async fn resolve_lan_status(address: Option<&str>) -> DeviceOnlineStatus {
+    let Some(address) = address.map(str::trim).filter(|address| !address.is_empty()) else {
+        return DeviceOnlineStatus::Unknown;
+    };
+    let address = address.trim_end_matches('.');
+    if is_mdns_address(address) && mdns_resolve_ipv4(address).await {
+        return DeviceOnlineStatus::Online;
+    }
+    if ping_address(address).await {
+        DeviceOnlineStatus::Online
+    } else {
+        DeviceOnlineStatus::Offline
+    }
+}
+
+fn is_mdns_address(address: &str) -> bool {
+    address.parse::<Ipv4Addr>().is_err() && (!address.contains('.') || address.ends_with(".local"))
+}
+
+async fn mdns_resolve_ipv4(address: &str) -> bool {
+    let Ok(query) = build_mdns_query(address) else {
+        return false;
+    };
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return false;
+    };
+    if socket
+        .send_to(&query, (Ipv4Addr::new(224, 0, 0, 251), 5353))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(deadline);
+    let mut buffer = [0_u8; 1500];
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return false,
+            received = socket.recv_from(&mut buffer) => {
+                let Ok((len, _)) = received else {
+                    return false;
+                };
+                if mdns_response_has_ipv4_answer(&buffer[..len]) {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+fn build_mdns_query(address: &str) -> Result<Vec<u8>> {
+    let mut packet = vec![
+        0, 0, // transaction id
+        0, 0, // flags
+        0, 1, // questions
+        0, 0, // answers
+        0, 0, // authority records
+        0, 0, // additional records
+    ];
+    for label in address.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(anyhow!("invalid mDNS label"));
+        }
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&[
+        0, 1, // A
+        0x80, 1, // IN with unicast-response bit
+    ]);
+    Ok(packet)
+}
+
+fn mdns_response_has_ipv4_answer(packet: &[u8]) -> bool {
+    if packet.len() < 12 {
+        return false;
+    }
+    let questions = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let answers = u16::from_be_bytes([packet[6], packet[7]]) as usize
+        + u16::from_be_bytes([packet[8], packet[9]]) as usize
+        + u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    let mut offset = 12;
+    for _ in 0..questions {
+        if skip_dns_name(packet, &mut offset).is_none() || offset + 4 > packet.len() {
+            return false;
+        }
+        offset += 4;
+    }
+    for _ in 0..answers {
+        if skip_dns_name(packet, &mut offset).is_none() || offset + 10 > packet.len() {
+            return false;
+        }
+        let record_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let record_class = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) & 0x7fff;
+        let data_len = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+        offset += 10;
+        if offset + data_len > packet.len() {
+            return false;
+        }
+        if record_type == 1 && record_class == 1 && data_len == 4 {
+            return true;
+        }
+        offset += data_len;
+    }
+    false
+}
+
+fn skip_dns_name(packet: &[u8], offset: &mut usize) -> Option<()> {
+    loop {
+        let length = *packet.get(*offset)?;
+        *offset += 1;
+        if length == 0 {
+            return Some(());
+        }
+        if length & 0xc0 == 0xc0 {
+            *offset += 1;
+            return (*offset <= packet.len()).then_some(());
+        }
+        if length & 0xc0 != 0 {
+            return None;
+        }
+        *offset += length as usize;
+        if *offset > packet.len() {
+            return None;
+        }
+    }
+}
+
+async fn ping_address(address: &str) -> bool {
+    let command = if cfg!(windows) {
+        Command::new("ping")
+            .args(["-n", "1", "-w", "1000", address])
+            .output()
+    } else {
+        Command::new("ping")
+            .args(["-c", "1", "-W", "1", address])
+            .output()
+    };
+    let Ok(Ok(output)) = timeout(Duration::from_secs(2), command).await else {
+        return false;
+    };
+    output.status.success()
 }
 
 async fn read_folder_metadata(path: &Path) -> Result<FolderMetadata> {
@@ -1599,8 +1600,8 @@ async fn managed_installation_info(
 ) -> ApiResult<Json<ManagedInstallationInfo>> {
     let settings = read_settings(&state).await?;
     let project_dir = project_dir(&state, &settings).await?;
-    let install_dir = project_dir.join(MANAGED_INSTALL_DIR);
-    let executable_path = PathBuf::from(managed_install_esphome(&project_dir));
+    let install_dir = project_dir.join(esphome::MANAGED_INSTALL_DIR);
+    let executable_path = PathBuf::from(esphome::managed_install_esphome_path(&project_dir));
     let install_dir_exists = fs::try_exists(&install_dir).await?;
     let executable_exists = fs::try_exists(&executable_path).await?;
     let status = if executable_exists {
@@ -1611,7 +1612,7 @@ async fn managed_installation_info(
         ManagedInstallationStatus::NotInstalled
     };
     let version = if executable_exists {
-        managed_install_version(&executable_path).await
+        esphome::read_managed_install_version(&executable_path).await
     } else {
         None
     };
@@ -1657,7 +1658,9 @@ async fn run_publish(
     State(state): State<AppState>,
     Json(payload): Json<RunRequest>,
 ) -> ApiResult<Json<JobMeta>> {
-    start_publish_job(state, payload.device_path).await.map(Json)
+    start_publish_job(state, payload.device_path)
+        .await
+        .map(Json)
 }
 
 async fn run_logs(
@@ -1901,7 +1904,9 @@ async fn start_publish_job(state: AppState, device_path: String) -> ApiResult<Jo
         .unwrap_or_else(|_| config_path.to_string_lossy().replace('\\', "/"));
     let command = read_publish_shell_command(&config_path)
         .await?
-        .ok_or_else(|| ApiError::bad_request("missing # esphome-ui.publish_shell_command directive"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request("missing # esphome-ui.publish_shell_command directive")
+        })?;
 
     let id = Uuid::new_v4();
     let meta = JobMeta {
@@ -2039,7 +2044,12 @@ async fn run_process(
     events: Arc<RwLock<Vec<JobEvent>>>,
     mut cancel: broadcast::Receiver<()>,
 ) -> Result<ProcessExit> {
-    let (program, args) = build_command(settings, project_dir, config_arg, esphome_args)?;
+    let (program, args) = esphome::build_command(
+        &settings.invocation,
+        project_dir,
+        esphome_args,
+        Some(config_arg),
+    )?;
     run_command(program, args, project_dir, sender, events, &mut cancel).await
 }
 
@@ -2074,7 +2084,8 @@ async fn run_publish_process(
     let build_dir = project_dir.join(".esphome").join("build").join(stem);
     let firmware = find_firmware_artifact(&build_dir, "ota")
         .map_err(|error| anyhow!(error.message))?
-        .or(find_firmware_artifact(&build_dir, "factory").map_err(|error| anyhow!(error.message))?)
+        .or(find_firmware_artifact(&build_dir, "factory")
+            .map_err(|error| anyhow!(error.message))?)
         .ok_or_else(|| anyhow!("firmware artifact not found after compile"))?;
     let publish_env = read_publish_environment(config_path, settings, project_dir)
         .await
@@ -2198,7 +2209,7 @@ async fn install_managed_esphome(
     events: Arc<RwLock<Vec<JobEvent>>>,
     mut cancel: broadcast::Receiver<()>,
 ) -> Result<()> {
-    let install_dir = project_dir.join(MANAGED_INSTALL_DIR);
+    let install_dir = project_dir.join(esphome::MANAGED_INSTALL_DIR);
     fs::create_dir_all(project_dir).await?;
 
     let python = OsString::from("python");
@@ -2219,7 +2230,7 @@ async fn install_managed_esphome(
         ensure_success(code, "failed to create Python virtual environment")?;
     }
 
-    let pip = managed_install_python(&install_dir);
+    let pip = esphome::managed_install_python_path(&install_dir);
     let code = run_command(
         pip,
         vec![
@@ -2245,100 +2256,6 @@ fn ensure_success(exit: ProcessExit, message: &str) -> Result<()> {
         return Ok(());
     }
     Err(anyhow!("{message}"))
-}
-
-fn build_command(
-    settings: &Settings,
-    project_dir: &Path,
-    config_arg: &str,
-    mut esphome_args: Vec<String>,
-) -> Result<(OsString, Vec<String>)> {
-    esphome_args.push(config_arg.into());
-    match &settings.invocation {
-        InvocationSettings::LocalBinary { executable } => {
-            Ok((OsString::from(executable), esphome_args))
-        }
-        InvocationSettings::ManagedInstallation => {
-            Ok((managed_install_esphome(project_dir), esphome_args))
-        }
-        InvocationSettings::PythonModule { python } => {
-            let mut args = vec!["-m".into(), "esphome".into()];
-            args.extend(esphome_args);
-            Ok((OsString::from(python), args))
-        }
-        InvocationSettings::Docker { image, extra_args } => {
-            let mut args = vec![
-                "run".into(),
-                "--rm".into(),
-                "-v".into(),
-                format!("{}:/config", project_dir.display()),
-                "-w".into(),
-                "/config".into(),
-            ];
-            args.extend(extra_args.clone());
-            args.push(image.clone());
-            args.extend(esphome_args);
-            Ok((OsString::from("docker"), args))
-        }
-        InvocationSettings::Custom { command_template } => {
-            let command = command_template
-                .replace("{project_dir}", &project_dir.to_string_lossy())
-                .replace("{config}", config_arg)
-                .replace(
-                    "{args}",
-                    &esphome_args[..esphome_args.len().saturating_sub(1)].join(" "),
-                );
-            let parts =
-                shell_words::split(&command).context("failed to parse custom command template")?;
-            let (program, args) = parts
-                .split_first()
-                .ok_or_else(|| anyhow!("custom command template is empty"))?;
-            Ok((OsString::from(program), args.to_vec()))
-        }
-    }
-}
-
-fn managed_install_esphome(project_dir: &Path) -> OsString {
-    let install_dir = project_dir.join(MANAGED_INSTALL_DIR);
-    if cfg!(windows) {
-        install_dir
-            .join("Scripts")
-            .join("esphome.exe")
-            .into_os_string()
-    } else {
-        install_dir.join("bin").join("esphome").into_os_string()
-    }
-}
-
-fn managed_install_python(install_dir: &Path) -> OsString {
-    if cfg!(windows) {
-        install_dir
-            .join("Scripts")
-            .join("python.exe")
-            .into_os_string()
-    } else {
-        install_dir.join("bin").join("python").into_os_string()
-    }
-}
-
-async fn managed_install_version(executable_path: &Path) -> Option<String> {
-    let output = timeout(
-        Duration::from_secs(3),
-        Command::new(executable_path).arg("version").output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    let text = if output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stderr).to_string()
-    } else {
-        String::from_utf8_lossy(&output.stdout).to_string()
-    };
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn stream_lines<R>(
