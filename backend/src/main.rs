@@ -78,6 +78,7 @@ struct AppState {
     settings_path: PathBuf,
     jobs: Arc<RwLock<HashMap<Uuid, JobHandle>>>,
     device_metadata_permits: Arc<Semaphore>,
+    device_metadata_cache: Arc<RwLock<HashMap<String, DeviceMetadata>>>,
     mdns_socket: Arc<Mutex<Option<MdnsSocket>>>,
 }
 
@@ -385,6 +386,7 @@ async fn main() -> Result<()> {
         data_dir,
         jobs: Arc::new(RwLock::new(HashMap::new())),
         device_metadata_permits: Arc::new(Semaphore::new(DEVICE_METADATA_CONCURRENCY)),
+        device_metadata_cache: Arc::new(RwLock::new(HashMap::new())),
         mdns_socket: Arc::new(Mutex::new(None)),
     };
 
@@ -994,7 +996,15 @@ async fn load_device_metadata_for_path(state: &AppState, path: &str) -> ApiResul
         .map_err(|_| ApiError::service_unavailable("device metadata loader is unavailable"))?;
     let settings = read_settings(&state).await?;
     let project_dir = project_dir(&state, &settings).await?;
-    Ok(read_device_metadata(state, &absolute, &settings, &project_dir).await)
+    let metadata = read_device_metadata(state, &absolute, &settings, &project_dir).await;
+    if matches!(&metadata.metadata_source, DeviceMetadataSource::EspHome) {
+        state
+            .device_metadata_cache
+            .write()
+            .await
+            .insert(path.to_string(), metadata.clone());
+    }
+    Ok(metadata)
 }
 
 async fn device_metadata_stream(
@@ -1024,6 +1034,28 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
         .collect::<Vec<_>>();
     if paths.is_empty() {
         return;
+    }
+
+    // Reuse the most recent resolved config details immediately. The regular
+    // refresh below remains authoritative, and supplies the live LAN status.
+    let cached_metadata = state.device_metadata_cache.read().await.clone();
+    for path in &paths {
+        let Some(metadata) = cached_metadata.get(path).cloned() else {
+            continue;
+        };
+        let event = DeviceMetadataStreamEvent {
+            path: path.clone(),
+            metadata: DeviceMetadata {
+                online: DeviceOnlineStatus::Unknown,
+                ..metadata
+            },
+        };
+        let Ok(text) = serde_json::to_string(&event) else {
+            return;
+        };
+        if socket.send(Message::Text(text)).await.is_err() {
+            return;
+        }
     }
 
     loop {
