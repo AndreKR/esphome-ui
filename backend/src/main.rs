@@ -2047,7 +2047,8 @@ fn checksum_for_asset<'a>(manifest: &'a str, asset_name: &str) -> Option<&'a str
         let mut parts = line.split_whitespace();
         let checksum = parts.next()?;
         let filename = parts.next()?.trim_start_matches('*');
-        (filename == asset_name).then_some(checksum)
+        let basename = filename.rsplit(['/', '\\']).next()?;
+        (basename == asset_name).then_some(checksum)
     })
 }
 
