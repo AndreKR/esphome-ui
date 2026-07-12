@@ -1,4 +1,4 @@
-import type { ConfigTreeNode, DeviceMetadata, DeviceMetadataStreamEvent, DeviceSummary, EditorSchema, EditorSchemaBundle, FileContent, FileEntry, FolderIcon, JobMeta, ManagedInstallationInfo, Settings } from '../types/api';
+import type { ConfigTreeNode, DeviceMetadata, DeviceMetadataStreamEvent, DeviceSummary, EditorSchema, EditorSchemaBundle, FileContent, FileEntry, FolderIcon, JobMeta, ManagedInstallationInfo, Settings, UiUpdateResponse } from '../types/api';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, {
@@ -63,6 +63,7 @@ export const api = {
   logs: (devicePath: string, extraArgs: string[] = []) =>
     request<JobMeta>('/commands/logs', { method: 'POST', body: JSON.stringify({ devicePath, extraArgs }) }),
   installEspHome: () => request<JobMeta>('/commands/install-esphome', { method: 'POST' }),
+  updateUi: () => request<UiUpdateResponse>('/ui-update', { method: 'POST' }),
   firmwareUrl: (devicePath: string, artifact: 'factory' | 'ota' = 'factory') =>
     `/api/firmware?devicePath=${encodeURIComponent(devicePath)}&artifact=${encodeURIComponent(artifact)}`,
 };

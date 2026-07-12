@@ -7,7 +7,7 @@ use std::{
     hash::{Hash, Hasher},
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command as StdCommand, Stdio},
     sync::Arc,
 };
 
@@ -33,6 +33,7 @@ use if_addrs::IfAddr;
 #[cfg(feature = "embed-frontend")]
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::{
     fs,
@@ -54,13 +55,15 @@ const SCHEMA_HOST: &str = "https://schema.esphome.io";
 const SCHEMA_ADAPTER_VERSION: &str = "schema-esphome-io-v1";
 const DEVICE_METADATA_CONCURRENCY: usize = 4;
 const DEVICE_METADATA_STREAM_INTERVAL: Duration = Duration::from_secs(30);
+const UPDATE_REPOSITORY: &str = "andrekr/esphome-ui";
+const UPDATE_RELEASE_TAG: &str = "latest";
 
 #[derive(RustEmbed)]
 #[cfg(feature = "embed-frontend")]
 #[folder = "../frontend/dist"]
 struct EmbeddedFrontend;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 struct Args {
     #[arg(long, env = "ESPHOME_UI_HOST", default_value = "127.0.0.1")]
     host: String,
@@ -70,11 +73,16 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, env = "ESPHOME_UI_FRONTEND_DIST")]
     frontend_dist: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    apply_update: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "apply_update")]
+    target_executable: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 struct AppState {
     data_dir: PathBuf,
+    launch_args: Args,
     settings_path: PathBuf,
     jobs: Arc<RwLock<HashMap<Uuid, JobHandle>>>,
     device_metadata_permits: Arc<Semaphore>,
@@ -95,6 +103,24 @@ struct MdnsSocket {
     socket: UdpSocket,
     options_socket: StdUdpSocket,
     interfaces: Vec<Ipv4Addr>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiUpdateResponse {
+    version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +406,14 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(staged_executable) = &args.apply_update {
+        let target_executable = args
+            .target_executable
+            .as_ref()
+            .context("--target-executable is required with --apply-update")?;
+        apply_update(staged_executable, target_executable, &args)?;
+        return Ok(());
+    }
     initialize_config_dir(&args.data_dir).await?;
     let data_dir = absolute_path(&args.data_dir)?;
     let (mdns_updates, _) = broadcast::channel(64);
@@ -388,6 +422,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         settings_path: data_dir.join(UI_METADATA_FILE),
         data_dir,
+        launch_args: args.clone(),
         jobs: Arc::new(RwLock::new(HashMap::new())),
         device_metadata_permits: Arc::new(Semaphore::new(DEVICE_METADATA_CONCURRENCY)),
         device_metadata_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -402,6 +437,7 @@ async fn main() -> Result<()> {
 
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/ui-update", post(start_ui_update))
         .route("/settings", get(get_settings).put(save_settings))
         .route("/managed-installation", get(managed_installation_info))
         .route("/editor/schema", get(editor_schema))
@@ -1884,6 +1920,177 @@ async fn run_logs(
 
 async fn run_install_esphome(State(state): State<AppState>) -> ApiResult<Json<JobMeta>> {
     start_install_job(state).await.map(Json)
+}
+
+async fn start_ui_update(State(state): State<AppState>) -> ApiResult<Json<UiUpdateResponse>> {
+    let current_executable =
+        std::env::current_exe().context("could not determine the current executable")?;
+    let asset_name = update_asset_name()?;
+    let release = fetch_latest_release().await?;
+    let binary = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == asset_name)
+        .ok_or_else(|| {
+            ApiError::service_unavailable(format!(
+                "release {} has no {asset_name} asset",
+                release.tag_name
+            ))
+        })?;
+    let checksum = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "SHA256SUMS")
+        .ok_or_else(|| ApiError::service_unavailable("release has no SHA256SUMS asset"))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("esphome-ui")
+        .build()
+        .context("could not create update client")?;
+    let checksum_manifest = client
+        .get(&checksum.browser_download_url)
+        .send()
+        .await
+        .context("could not download release checksums")?
+        .error_for_status()
+        .context("could not download release checksums")?
+        .text()
+        .await
+        .context("could not read release checksums")?;
+    let expected_checksum =
+        checksum_for_asset(&checksum_manifest, &asset_name).ok_or_else(|| {
+            ApiError::service_unavailable(format!("release checksums do not list {asset_name}"))
+        })?;
+    let bytes = client
+        .get(&binary.browser_download_url)
+        .send()
+        .await
+        .context("could not download the update")?
+        .error_for_status()
+        .context("could not download the update")?
+        .bytes()
+        .await
+        .context("could not read the update")?;
+    let actual_checksum = format!("{:x}", Sha256::digest(&bytes));
+    if !actual_checksum.eq_ignore_ascii_case(expected_checksum) {
+        return Err(ApiError::service_unavailable(
+            "downloaded update did not match its SHA-256 checksum",
+        ));
+    }
+
+    let staged_executable = update_staging_path(&current_executable)?;
+    fs::write(&staged_executable, &bytes)
+        .await
+        .context("could not write the downloaded update beside the current executable")?;
+    std::fs::set_permissions(
+        &staged_executable,
+        std::fs::metadata(&current_executable)
+            .context("could not read the current executable permissions")?
+            .permissions(),
+    )
+    .context("could not set the downloaded update permissions")?;
+    if let Err(error) = StdCommand::new(&current_executable)
+        .arg("--apply-update")
+        .arg(&staged_executable)
+        .arg("--target-executable")
+        .arg(&current_executable)
+        .args(restart_arguments(&state.launch_args))
+        .spawn()
+    {
+        let _ = fs::remove_file(&staged_executable).await;
+        return Err(error)
+            .context("could not start the update helper")
+            .map_err(ApiError::from);
+    }
+
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        std::process::exit(0);
+    });
+    Ok(Json(UiUpdateResponse {
+        version: release.tag_name,
+    }))
+}
+
+async fn fetch_latest_release() -> ApiResult<GithubRelease> {
+    reqwest::Client::builder()
+        .user_agent("esphome-ui")
+        .build()
+        .context("could not create update client")?
+        .get(format!(
+            "https://api.github.com/repos/{UPDATE_REPOSITORY}/releases/tags/{UPDATE_RELEASE_TAG}"
+        ))
+        .send()
+        .await
+        .context("could not contact GitHub")?
+        .error_for_status()
+        .context("could not load the latest release")?
+        .json()
+        .await
+        .context("could not read the latest release")
+        .map_err(ApiError::from)
+}
+
+fn update_asset_name() -> ApiResult<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return Ok("esphome-ui-windows-x86_64.exe");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return Ok("esphome-ui-linux-x86_64");
+    #[allow(unreachable_code)]
+    Err(ApiError::service_unavailable(
+        "UI updates are currently available only for Windows and Linux x86_64 binaries",
+    ))
+}
+
+fn checksum_for_asset<'a>(manifest: &'a str, asset_name: &str) -> Option<&'a str> {
+    manifest.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let checksum = parts.next()?;
+        let filename = parts.next()?.trim_start_matches('*');
+        (filename == asset_name).then_some(checksum)
+    })
+}
+
+fn update_staging_path(current_executable: &Path) -> ApiResult<PathBuf> {
+    let filename = current_executable
+        .file_name()
+        .context("current executable has no file name")?
+        .to_string_lossy();
+    Ok(current_executable.with_file_name(format!("{filename}.update")))
+}
+
+fn restart_arguments(args: &Args) -> Vec<OsString> {
+    let mut values = vec![
+        "--host".into(),
+        args.host.clone().into(),
+        "--port".into(),
+        args.port.to_string().into(),
+        "--data-dir".into(),
+        args.data_dir.clone().into_os_string(),
+    ];
+    if let Some(frontend_dist) = &args.frontend_dist {
+        values.push("--frontend-dist".into());
+        values.push(frontend_dist.clone().into_os_string());
+    }
+    values
+}
+
+fn apply_update(staged_executable: &Path, target_executable: &Path, args: &Args) -> Result<()> {
+    for _ in 0..120 {
+        match std::fs::rename(staged_executable, target_executable) {
+            Ok(()) => {
+                StdCommand::new(target_executable)
+                    .args(restart_arguments(args))
+                    .spawn()
+                    .context("could not restart ESPHome UI after updating")?;
+                return Ok(());
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+    Err(anyhow!(
+        "could not replace the current executable with the downloaded update"
+    ))
 }
 
 async fn list_jobs(State(state): State<AppState>) -> ApiResult<Json<Vec<JobMeta>>> {

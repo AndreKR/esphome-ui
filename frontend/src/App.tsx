@@ -23,6 +23,8 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string>();
   const [error, setError] = useState<string>();
+  const [updatingUi, setUpdatingUi] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string>();
   const internalHashChange = useRef(false);
   const deviceMetadataByPathRef = useRef<Record<string, DeviceMetadata>>({});
   const metadataRefreshJobIds = useRef(new Set<string>());
@@ -317,6 +319,18 @@ export function App() {
     await refreshShell();
   };
 
+  const updateUi = async () => {
+    setUpdatingUi(true);
+    setUpdateStatus('Downloading the latest release...');
+    try {
+      const update = await api.updateUi();
+      setUpdateStatus(`Restarting with ${update.version}...`);
+    } catch (cause) {
+      setUpdatingUi(false);
+      setUpdateStatus(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
   return (
     <main className="flex h-screen min-h-0 flex-col overflow-hidden bg-slate-50 text-slate-950">
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4">
@@ -394,6 +408,9 @@ export function App() {
         onChange={setSettings}
         onSave={() => void saveSettings()}
         onInstallEspHome={() => void installEspHome()}
+        onUpdateUi={() => void updateUi()}
+        updateStatus={updateStatus}
+        updatingUi={updatingUi}
         onClose={() => setSettingsOpen(false)}
       />
     </main>

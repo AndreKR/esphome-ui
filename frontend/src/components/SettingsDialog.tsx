@@ -1,4 +1,4 @@
-import { CheckCircle2, CircleAlert, X } from 'lucide-react';
+import { CheckCircle2, CircleAlert, Download, X } from 'lucide-react';
 import type { InvocationSettings, ManagedInstallationInfo, Settings } from '../types/api';
 
 interface Props {
@@ -8,10 +8,13 @@ interface Props {
   onChange: (settings: Settings) => void;
   onSave: () => void;
   onInstallEspHome: () => void;
+  onUpdateUi: () => void;
+  updateStatus?: string;
+  updatingUi: boolean;
   onClose: () => void;
 }
 
-export function SettingsDialog({ open, settings, managedInstallation, onChange, onSave, onInstallEspHome, onClose }: Props) {
+export function SettingsDialog({ open, settings, managedInstallation, onChange, onSave, onInstallEspHome, onUpdateUi, updateStatus, updatingUi, onClose }: Props) {
   if (!open) return null;
   const invocation = settings.invocation;
   const setInvocation = (next: InvocationSettings) => onChange({ ...settings, invocation: next });
@@ -74,6 +77,22 @@ export function SettingsDialog({ open, settings, managedInstallation, onChange, 
           {invocation.type === 'custom' && (
             <TextInput label="Command template" value={invocation.commandTemplate} onChange={(commandTemplate) => setInvocation({ ...invocation, commandTemplate })} />
           )}
+          <div className="border-t border-slate-200 pt-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-slate-800">ESPHome UI</p>
+                {updateStatus && <p className="mt-1 text-sm text-slate-600">{updateStatus}</p>}
+              </div>
+              <button
+                className="flex shrink-0 items-center gap-2 rounded border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60"
+                onClick={onUpdateUi}
+                disabled={updatingUi}
+              >
+                <Download size={16} />
+                {updatingUi ? 'Updating...' : 'Update UI'}
+              </button>
+            </div>
+          </div>
         </div>
         <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
           <button className="rounded border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50" onClick={onClose}>Cancel</button>

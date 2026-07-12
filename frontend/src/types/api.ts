@@ -72,6 +72,10 @@ export interface ManagedInstallationInfo {
   executableExists: boolean;
 }
 
+export interface UiUpdateResponse {
+  version: string;
+}
+
 export type EditorSchemaValueKind = 'block' | 'boolean' | 'enum' | 'string';
 
 export interface EditorSchemaField {
