@@ -1215,6 +1215,7 @@ async fn read_device_metadata(
     settings: &Settings,
     project_dir: &Path,
 ) -> DeviceMetadata {
+    // Resolve the YAML through ESPHome for substitutions, packages, includes, and secrets.
     let config_arg = relative_slash(project_dir, path)
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
     let resolved_config =
@@ -1232,24 +1233,25 @@ async fn read_device_metadata(
                 };
             }
         };
+
+    // Read ESPHome's local build record for supplemental address and build-version data.
     let storage = read_device_storage(project_dir, path).await;
+
+    // Get the device identity and platform from the resolved configuration
     let esphome = yaml_mapping_get(&resolved_config, "esphome");
     let name = esphome
         .and_then(|value| yaml_mapping_get(value, "name"))
         .and_then(yaml_string);
     let platform = device_platform_from_config(&resolved_config);
-    let address = storage
-        .as_ref()
-        .and_then(|value| value.get("address"))
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .or_else(|| device_address_from_config(&resolved_config))
-        .or_else(|| name.as_ref().map(|name| format!("{name}.local")));
+
+    // The installed version was recorded when ESPHome built the firmware
     let esphome_version = storage
         .as_ref()
         .and_then(|value| value.get("esphome_version"))
         .and_then(|value| value.as_str())
         .map(str::to_string);
+
+    // Compare that recorded build version with the configured ESPHome invocation.
     let current_version = esphome::read_version(&settings.invocation, project_dir)
         .await
         .as_deref()
@@ -1258,8 +1260,11 @@ async fn read_device_metadata(
         .as_ref()
         .zip(current_version.as_ref())
         .map(|(built, current)| built != current);
-    let online = resolve_lan_status(address.as_deref()).await;
 
+    // Query the device's mDNS hostname to determine the current LAN status.
+    let online = resolve_lan_status(name.as_deref()).await;
+
+    // Combine resolved-config metadata, supplemental build state, and live LAN status.
     DeviceMetadata {
         name: name.or_else(|| {
             path.file_stem()
@@ -1336,14 +1341,6 @@ fn device_platform_from_config(config: &serde_yaml::Value) -> Option<String> {
         .map(|platform| (*platform).to_string())
 }
 
-fn device_address_from_config(config: &serde_yaml::Value) -> Option<String> {
-    ["wifi", "ethernet"]
-        .into_iter()
-        .find_map(|component| yaml_mapping_get(config, component))
-        .and_then(|component| yaml_mapping_get(component, "use_address"))
-        .and_then(yaml_string)
-}
-
 fn yaml_mapping_get<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
     value
         .as_mapping()?
@@ -1369,23 +1366,16 @@ fn yaml_u16(value: &serde_yaml::Value) -> Option<u16> {
     }
 }
 
-async fn resolve_lan_status(address: Option<&str>) -> DeviceOnlineStatus {
-    let Some(address) = address.map(str::trim).filter(|address| !address.is_empty()) else {
+async fn resolve_lan_status(name: Option<&str>) -> DeviceOnlineStatus {
+    let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
         return DeviceOnlineStatus::Unknown;
     };
-    let address = address.trim_end_matches('.');
-    if is_mdns_address(address) && mdns_resolve_ipv4(address).await {
-        return DeviceOnlineStatus::Online;
-    }
-    if ping_address(address).await {
+    let hostname = format!("{}.local", name.trim_end_matches('.'));
+    if mdns_resolve_ipv4(&hostname).await {
         DeviceOnlineStatus::Online
     } else {
         DeviceOnlineStatus::Offline
     }
-}
-
-fn is_mdns_address(address: &str) -> bool {
-    address.parse::<Ipv4Addr>().is_err() && (!address.contains('.') || address.ends_with(".local"))
 }
 
 async fn mdns_resolve_ipv4(address: &str) -> bool {
@@ -1497,22 +1487,6 @@ fn skip_dns_name(packet: &[u8], offset: &mut usize) -> Option<()> {
             return None;
         }
     }
-}
-
-async fn ping_address(address: &str) -> bool {
-    let command = if cfg!(windows) {
-        Command::new("ping")
-            .args(["-n", "1", "-w", "1000", address])
-            .output()
-    } else {
-        Command::new("ping")
-            .args(["-c", "1", "-W", "1", address])
-            .output()
-    };
-    let Ok(Ok(output)) = timeout(Duration::from_secs(2), command).await else {
-        return false;
-    };
-    output.status.success()
 }
 
 async fn read_folder_metadata(path: &Path) -> Result<FolderMetadata> {
