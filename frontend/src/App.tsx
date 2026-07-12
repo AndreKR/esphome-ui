@@ -25,6 +25,7 @@ export function App() {
   const [error, setError] = useState<string>();
   const internalHashChange = useRef(false);
   const deviceMetadataByPathRef = useRef<Record<string, DeviceMetadata>>({});
+  const metadataRefreshJobIds = useRef(new Set<string>());
 
   const dirty = content !== savedContent;
   const devicePathKey = useMemo(() => (configTree ? collectDevicePaths(configTree).join('\0') : ''), [configTree]);
@@ -187,6 +188,19 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [loadJobs, runningJobCount]);
 
+  useEffect(() => {
+    let refreshMetadata = false;
+    for (const job of jobs) {
+      if (job.status !== 'running' && metadataRefreshJobIds.current.delete(job.id)) {
+        refreshMetadata = true;
+      }
+    }
+    if (refreshMetadata) {
+      setMetadataReloadToken((current) => current + 1);
+      void loadShell();
+    }
+  }, [jobs, loadShell]);
+
   const saveCurrentFile = async () => {
     if (!selectedPath) return undefined;
     setSaving(true);
@@ -194,6 +208,7 @@ export function App() {
       const file = await api.saveFile(selectedPath, content);
       setSavedContent(file.content);
       await loadShell();
+      setMetadataReloadToken((current) => current + 1);
       return file.path;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -259,6 +274,7 @@ export function App() {
     }
     try {
       const job = kind === 'compile' ? await api.compile(devicePath) : kind === 'ota' ? await api.ota(devicePath) : kind === 'publish' ? await api.publish(devicePath) : await api.logs(devicePath);
+      if (kind !== 'logs') metadataRefreshJobIds.current.add(job.id);
       setSelectedJobId(job.id);
       setJobsOpen(true);
       await loadJobs();
@@ -294,6 +310,7 @@ export function App() {
     const next = await api.saveSettings(settings);
     setSettings(next);
     const job = await api.installEspHome();
+    metadataRefreshJobIds.current.add(job.id);
     setSelectedJobId(job.id);
     setJobsOpen(true);
     setSettingsOpen(false);

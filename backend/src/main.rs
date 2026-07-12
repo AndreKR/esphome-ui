@@ -53,7 +53,7 @@ const UI_CACHE_DIR: &str = ".esphome-ui-cache";
 const SCHEMA_HOST: &str = "https://schema.esphome.io";
 const SCHEMA_ADAPTER_VERSION: &str = "schema-esphome-io-v1";
 const DEVICE_METADATA_CONCURRENCY: usize = 4;
-const DEVICE_METADATA_STREAM_INTERVAL: Duration = Duration::from_secs(5);
+const DEVICE_METADATA_STREAM_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(RustEmbed)]
 #[cfg(feature = "embed-frontend")]
@@ -80,6 +80,7 @@ struct AppState {
     device_metadata_permits: Arc<Semaphore>,
     device_metadata_cache: Arc<RwLock<HashMap<String, DeviceMetadata>>>,
     mdns_socket: Arc<Mutex<Option<MdnsSocket>>>,
+    mdns_updates: broadcast::Sender<String>,
 }
 
 #[derive(Clone)]
@@ -381,6 +382,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     initialize_config_dir(&args.data_dir).await?;
     let data_dir = absolute_path(&args.data_dir)?;
+    let (mdns_updates, _) = broadcast::channel(64);
+    start_mdns_listener(mdns_updates.clone());
 
     let state = AppState {
         settings_path: data_dir.join(UI_METADATA_FILE),
@@ -389,6 +392,7 @@ async fn main() -> Result<()> {
         device_metadata_permits: Arc::new(Semaphore::new(DEVICE_METADATA_CONCURRENCY)),
         device_metadata_cache: Arc::new(RwLock::new(HashMap::new())),
         mdns_socket: Arc::new(Mutex::new(None)),
+        mdns_updates,
     };
 
     migrate_legacy_settings(&state.data_dir, &state.settings_path).await?;
@@ -1037,8 +1041,7 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
         return;
     }
 
-    // Reuse the most recent resolved config details immediately. The regular
-    // refresh below remains authoritative, and supplies the live LAN status.
+    // Answer from the cache first.
     let cached_metadata = state.device_metadata_cache.read().await.clone();
     for path in &paths {
         let Some(metadata) = cached_metadata.get(path).cloned() else {
@@ -1059,22 +1062,58 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
         }
     }
 
-    loop {
-        // Start one metadata lookup per requested path
-        let results = futures::stream::iter(paths.clone().into_iter().map(|path| {
-            let state = state.clone();
-            async move {
-                let result = load_device_metadata_for_path(&state, &path).await;
-                (path, result)
-            }
-        }));
-        let mut results = futures::StreamExt::buffer_unordered(results, paths.len());
+    // Resolve the config.
+    // Instead of doing that in the auto-refresh loop, the frontend will reconnect
+    // when this needs to run again.
+    let results = futures::stream::iter(paths.clone().into_iter().map(|path| {
+        let state = state.clone();
+        async move {
+            let result = load_device_metadata_for_path(&state, &path).await;
+            (path, result)
+        }
+    }));
+    let mut results = futures::StreamExt::buffer_unordered(results, paths.len());
+    let mut metadata_by_path = HashMap::new();
+    let mut mdns_updates = state.mdns_updates.subscribe();
 
-        // Send each result as soon as its lookup finishes.
-        while let Some((path, result)) = futures::StreamExt::next(&mut results).await {
-            match result {
-                Ok(metadata) => {
-                    let event = DeviceMetadataStreamEvent { path, metadata };
+    // Send each result as soon as its lookup finishes.
+    while let Some((path, result)) = futures::StreamExt::next(&mut results).await {
+        match result {
+            Ok(metadata) => {
+                metadata_by_path.insert(path.clone(), metadata.clone());
+                let event = DeviceMetadataStreamEvent { path, metadata };
+                let Ok(text) = serde_json::to_string(&event) else {
+                    return;
+                };
+                if socket.send(Message::Text(text)).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(path, error = %error.message, "device metadata stream skipped path")
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            // Refresh online status regularly
+            _ = tokio::time::sleep(DEVICE_METADATA_STREAM_INTERVAL) => {
+                let status_targets = metadata_by_path
+                    .iter()
+                    .filter(|(_, metadata)| matches!(&metadata.metadata_source, DeviceMetadataSource::EspHome))
+                    .filter_map(|(path, metadata)| metadata.name.as_deref().map(|name| (path.clone(), name.to_string())))
+                    .collect::<Vec<_>>();
+                for (path, name) in status_targets {
+                    let online = resolve_lan_status(&state.mdns_socket, Some(&name)).await;
+                    let Some(metadata) = metadata_by_path.get_mut(&path) else {
+                        continue;
+                    };
+                    metadata.online = online;
+                    let event = DeviceMetadataStreamEvent {
+                        path,
+                        metadata: metadata.clone(),
+                    };
                     let Ok(text) = serde_json::to_string(&event) else {
                         return;
                     };
@@ -1082,17 +1121,40 @@ async fn handle_device_metadata_stream(state: AppState, mut socket: WebSocket) {
                         return;
                     }
                 }
-                Err(error) => {
-                    tracing::debug!(path, error = %error.message, "device metadata stream skipped path")
+            }
+            // Refresh online status when a device announces itself
+            announcement = mdns_updates.recv() => {
+                let Ok(hostname) = announcement else {
+                    continue;
+                };
+                let matching_paths = metadata_by_path
+                    .iter()
+                    .filter(|(_, metadata)| matches!(&metadata.metadata_source, DeviceMetadataSource::EspHome))
+                    .filter_map(|(path, metadata)| {
+                        let name = metadata.name.as_deref()?;
+                        (format!("{}.local", name.trim_end_matches('.')).eq_ignore_ascii_case(&hostname))
+                            .then(|| path.clone())
+                    })
+                    .collect::<Vec<_>>();
+                for path in matching_paths {
+                    let Some(metadata) = metadata_by_path.get_mut(&path) else {
+                        continue;
+                    };
+                    metadata.online = DeviceOnlineStatus::Online;
+                    let event = DeviceMetadataStreamEvent {
+                        path,
+                        metadata: metadata.clone(),
+                    };
+                    let Ok(text) = serde_json::to_string(&event) else {
+                        return;
+                    };
+                    if socket.send(Message::Text(text)).await.is_err() {
+                        return;
+                    }
                 }
             }
-        }
-
-        // Sleep before the next round
-        tokio::select! {
-            _ = tokio::time::sleep(DEVICE_METADATA_STREAM_INTERVAL) => {}
+            // A close or socket error ends the stream; other messages are ignored.
             message = socket.recv() => {
-                // A close or socket error ends the stream; other messages only wake the refresh loop.
                 if message.is_none() || matches!(message, Some(Ok(Message::Close(_)) | Err(_))) {
                     return;
                 }
@@ -1477,7 +1539,10 @@ async fn mdns_resolve_ipv4(
                 let Ok((len, _)) = received else {
                     return None;
                 };
-                if mdns_response_has_ipv4_answer(&buffer[..len], address) {
+                if mdns_response_ipv4_names(&buffer[..len])
+                    .iter()
+                    .any(|hostname| hostname.eq_ignore_ascii_case(address.trim_end_matches('.')))
+                {
                     return Some(true);
                 }
             }
@@ -1509,6 +1574,24 @@ fn open_mdns_socket() -> Result<MdnsSocket> {
         options_socket,
         interfaces,
     })
+}
+
+fn start_mdns_listener(updates: broadcast::Sender<String>) {
+    let Ok(socket) = open_mdns_socket() else {
+        tracing::warn!("could not open mDNS announcement listener");
+        return;
+    };
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 1500];
+        loop {
+            let Ok((len, _)) = socket.socket.recv_from(&mut buffer).await else {
+                return;
+            };
+            for hostname in mdns_response_ipv4_names(&buffer[..len]) {
+                let _ = updates.send(hostname);
+            }
+        }
+    });
 }
 
 fn mdns_interfaces() -> Result<Vec<Ipv4Addr>> {
@@ -1546,9 +1629,9 @@ fn build_mdns_query(address: &str) -> Result<Vec<u8>> {
     Ok(packet)
 }
 
-fn mdns_response_has_ipv4_answer(packet: &[u8], address: &str) -> bool {
+fn mdns_response_ipv4_names(packet: &[u8]) -> Vec<String> {
     if packet.len() < 12 {
-        return false;
+        return Vec::new();
     }
     let questions = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let answers = u16::from_be_bytes([packet[6], packet[7]]) as usize
@@ -1557,34 +1640,31 @@ fn mdns_response_has_ipv4_answer(packet: &[u8], address: &str) -> bool {
     let mut offset = 12;
     for _ in 0..questions {
         if read_dns_name(packet, &mut offset).is_none() || offset + 4 > packet.len() {
-            return false;
+            return Vec::new();
         }
         offset += 4;
     }
+    let mut names = Vec::new();
     for _ in 0..answers {
         let Some(name) = read_dns_name(packet, &mut offset) else {
-            return false;
+            return Vec::new();
         };
         if offset + 10 > packet.len() {
-            return false;
+            return Vec::new();
         }
         let record_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
         let record_class = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) & 0x7fff;
         let data_len = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
         offset += 10;
         if offset + data_len > packet.len() {
-            return false;
+            return Vec::new();
         }
-        if record_type == 1
-            && record_class == 1
-            && data_len == 4
-            && name.eq_ignore_ascii_case(address.trim_end_matches('.'))
-        {
-            return true;
+        if record_type == 1 && record_class == 1 && data_len == 4 {
+            names.push(name);
         }
         offset += data_len;
     }
-    false
+    names
 }
 
 fn read_dns_name(packet: &[u8], offset: &mut usize) -> Option<String> {
